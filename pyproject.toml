@@ -1,7 +1,7 @@
 [project]
 name = "devops_flow"
-version = "0.2.0"
-description = "Flow- en sprintmetrics van een Jira-project, als tabellen voor Excel"
+version = "0.3.0"
+description = "Flow- en sprintmetrics en verstoringen per software uit Jira, als tabellen voor Excel"
 requires-python = ">=3.11"
 dependencies = [
     "requests>=2.31",

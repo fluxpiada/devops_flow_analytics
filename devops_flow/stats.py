@@ -59,6 +59,21 @@ def robust_z(x: float, values: list[float]) -> float | None:
     return (x - med) / (MAD_SIGMA * mad) if mad else None
 
 
+def percentile_inc(values: Iterable[float], q: float) -> float | None:
+    """Als Excel's PERCENTILE.INC: lineair tussen de twee dichtstbijzijnde waarden.
+
+    Zelfde definitie als de P85 op het dashboard, zodat Python en Excel hetzelfde
+    getal geven. None zonder waarden.
+    """
+    xs = sorted(values)
+    if not xs:
+        return None
+    pos = (len(xs) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(xs) - 1)
+    return xs[lo] + (xs[hi] - xs[lo]) * (pos - lo)
+
+
 def percent_rank(x: float, values: list[float]) -> float:
     """Aandeel van de andere waarden dat kleiner is — als PERCENTRANK.INC."""
     return sum(v < x for v in values) / (len(values) - 1) if len(values) > 1 else 0.0

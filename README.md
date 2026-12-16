@@ -185,9 +185,9 @@ PowerShell gelijk, behalve het openen van het dashboard (stap 3).
    uv run pytest
    ```
 
-   Verwacht: `48 passed`. Faalt er iets, dan is het rekenwerk (feestdagen,
-   werkdagen, werkuren, cycle time, CFD, sprints, waardestroom, XmR-limieten)
-   stuk; draai dan niet verder.
+   Verwacht: `69 passed`. Faalt er iets, dan is het rekenwerk (feestdagen,
+   werkdagen, werkuren, cycle time, CFD, sprints, waardestroom, XmR-limieten,
+   verstoringen) stuk; draai dan niet verder.
 
 2. **Een echte run** — VPN aan, `creds.yaml` aanwezig:
 
@@ -233,6 +233,123 @@ PowerShell gelijk, behalve het openen van het dashboard (stap 3).
 
 6. **Tweede run** (zonder `--refresh`) moet `… issues uit cache` melden en in
    seconden klaar zijn.
+
+## Verstoringen per software (`defects`)
+
+`devops-flow defects` telt de verstoringen (incidents, bugs) op een lijst
+software. Per software, prioriteit, behandelgroep en maand zet het op een rij
+hoeveel het er waren en hoe lang ze duurden. Bedoeld als onderbouwing: bij
+welke software gaat tijd verloren door storingen, en hoeveel.
+
+**Waar de verstoringen staan.** Het veld *Software* is een
+CMDB-objectveld (Assets/Insight). Verstoringen op software staan meestal als
+*Incident* in **ITS** (ICT Servicedesk), niet in een teamproject. De
+behandelgroep (*Assignment Group*) zegt welk beheerteam ze oppakte.
+Vindt de run niets in het gekozen project, dan meldt hij in welke projecten
+(en onder welke issuetypes) de software wél voorkomt.
+
+**Software opgeven.** Per software een van drie vormen:
+
+- een CMDB-naam: `Mapkit`
+- een CI-sleutel: `CI-1234`
+- `naam=CI-sleutel`: dan staat die naam in het rapport, bijvoorbeeld
+  `Digitale Tweeling Distributie Backend=CI-12345`
+
+Een naam moet precies één CMDB-object treffen, anders stopt de run met de
+kandidaten erbij. Bij een Software- en een Module-object met dezelfde naam
+telt het Software-object. JQL vindt dit veld alleen op sleutel: op naam geeft
+Jira zonder foutmelding 0 resultaten terug. Daarom wordt elke naam eerst in
+de CMDB opgezocht. Zelf zoeken kan met `--find TEKST`.
+
+| Getal | Definitie | Basis |
+| --- | --- | --- |
+| Duur | kalenderuren van begin tot oplossing (laatste stap naar Done). Begin = *Datum/tijdstip incident* als dat gevuld is, anders het aanmaakmoment | afgeleid: hoe lang de melding openstond, géén gemeten uitval |
+| Doorlooptijd | werkdagen van aanmaken tot oplossen | afgeleid, dezelfde definitie als het flow-dashboard |
+| SLA | *Time to resolution* van de servicedesk: verstreken uren op de SLA-kalender, het doel en of het geschonden is | gemeten door Jira |
+| Gemeten downtime | *Downtime in uren*, op de verstoring zelf of op een gekoppelde melding (MIR) | gemeten, maar handmatig ingevuld en zelden aanwezig |
+| Heropend | van Done terug naar een open status | afgeleid |
+
+Mediaan en P85 (zoals `PERCENTILE.INC` in Excel) tellen alleen over
+opgeloste verstoringen die niet backfilled zijn. Een verstoring op twee
+gevraagde software telt bij allebei mee; de totaalrij telt hem één keer.
+Het rapport noemt per getal hoe vaak het gemeten is in plaats van afgeleid.
+
+macOS / Linux:
+
+```bash
+uv run devops-flow defects ITS --find "Digital Twin"            # CI-sleutels opzoeken
+uv run devops-flow defects ITS --software "Mapkit, AWS Platform"
+uv run devops-flow defects ITS --software-file cases/dtd_downtime/software.txt --out-dir cases/dtd_downtime
+uv run devops-flow defects ITS --software Mapkit --and "priority = 'P1 - Blocking'"
+```
+
+Windows (PowerShell):
+
+```powershell
+uv run devops-flow defects ITS --find "Digital Twin"
+uv run devops-flow defects ITS --software-file cases\dtd_downtime\software.txt --out-dir cases\dtd_downtime
+uv run devops-flow defects ITS --software Mapkit --and "priority = 'P1 - Blocking'"
+```
+
+Zet waarden binnen `--and` tussen enkele aanhalingstekens; JQL accepteert
+die. Windows PowerShell 5.1 haalt namelijk dubbele aanhalingstekens binnen
+een argument weg voordat het programma ze ziet.
+
+Het software-bestand bevat één opgave per regel. `#` begint commentaar, ook
+achter een opgave. Het is UTF-8, met of zonder BOM, dus Kladblok is prima:
+
+```text
+# DTD-stack
+Digitale Tweeling Distributie Backend=CI-12345   # CMDB: Digital Twin Distributie Backend
+Mapkit                                            # alleen voor MOD
+```
+
+| Optie | Default | |
+| --- | --- | --- |
+| `ITS` of een Jira-URL | — (verplicht) | het project waarin de verstoringen gemeld worden |
+| `--software …` | — | software om op te filteren; herhaalbaar, komma's scheiden |
+| `--software-file PAD` | — | tekstbestand met één software per regel (zie hierboven) |
+| `--find TEKST` | — | zoek CMDB-objecten waarvan de naam TEKST bevat, toon sleutel, type en aantal issues in het project, en stop |
+| `--types A,B` | `Incident,Bug` | issuetypes die als verstoring tellen; `--types ""` = alle |
+| `--months N` | 24 | venster: aangemaakt in de laatste N maanden, plus alles wat nog open is |
+| `--and JQL` | — | extra JQL-voorwaarde, bv. `"priority = 'P1 - Blocking'"` |
+| `--software-field` | `Software` | naam of id (`customfield_…`) van het software-veld |
+| `--start-field` | `Datum/tijdstip incident` | veld met het begin van de verstoring; `""` = altijd het aanmaakmoment |
+| `--downtime-field` | `Downtime in uren` | urenveld met gemeten downtime; `""` = niet gebruiken |
+| `--group-field` | `Assignment Group` | veld met de behandelgroep; `""` = niet gebruiken |
+| `--refresh` | uit | negeer de cache; een andere vraag (venster, software, velden) haalt sowieso vers op |
+| `--creds PAD`, `--out-dir PAD` | als hierboven | resultaten in `<out-dir>/<PROJECT>/defects/` |
+
+Ontbreekt een optioneel veld op een andere Jira, dan meldt de run dat en
+blijft die kolom leeg.
+
+**Wat eruit komt**, in `<out-dir>/<PROJECT>/defects/`, elke run overschreven:
+
+- `defects_<PROJECT>.xlsx`, met deze tabs:
+  - *Overzicht*: de kerncijfers, verstoringen per maand gestapeld per
+    software, en verstoringen per software
+  - *Waardestroom*: waar de tijd zit, per status; let op *Waiting for
+    Supplier* en *Waiting for Customer*
+  - *Defects*, *PerSoftware*, *PerPrioriteit*, *PerGroep* en *PerMaand*
+  - *XmR*: de doorlooptijd per opgeloste verstoring
+  - *TimeInStatus*
+- `report.md`: bron en JQL, de cijfers per groep, de definities met hun
+  basis, de datakwaliteit en de kanttekeningen
+- `defects.csv`: één rij per verstoring, met een `url` voor de steekproef in
+  Jira
+- `per_software.csv`, `per_priority.csv`, `per_group.csv`, `per_month.csv`,
+  `time_in_status.csv` en `value_stream.csv`
+
+**Narekenen.** Neem drie verstoringen uit `defects.csv` en open hun `url`:
+
+- `done` is het moment van de stap naar *Resolved* in de *Geschiedenis*
+  (*History*).
+- `disruption_h` is het aantal uren van `incident_start` tot `done`.
+- `sla_resolution_h` en `sla_resolution_breached` staan in het SLA-paneel
+  van de servicedesk.
+
+Een verstoring met `downtime_source` = een issuesleutel heeft zijn downtime
+van die gekoppelde melding.
 
 ## Archief
 
