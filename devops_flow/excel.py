@@ -30,7 +30,13 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 from .workdays import WORKDAY_H
 
 
+def _xl(v):
+    """Een lijst (bv. meerdere software op één verstoring) als één cel."""
+    return "; ".join(map(str, v)) if isinstance(v, (list, tuple)) else v
+
+
 def _csv_cell(v) -> str:
+    v = _xl(v)
     if v is None:
         return ""
     if isinstance(v, bool):
@@ -65,11 +71,12 @@ def _sheet(wb: Workbook, name: str, header: list[str], rows: list[list]):
     ws = wb.create_sheet(name)
     ws.append(header)
     for row in rows:
-        ws.append(row)
+        ws.append([_xl(v) for v in row])
     cols = {h: get_column_letter(i + 1) for i, h in enumerate(header)}
     for h, col in cols.items():
         ws.column_dimensions[col].width = 60 if h == "summary" else 14
-        fmt = ("yyyy-mm-dd hh:mm" if h in ("created", "started", "done", "left_at")
+        fmt = ("yyyy-mm-dd hh:mm" if h in ("created", "started", "done", "left_at",
+                                           "incident_start")
                else "yyyy-mm-dd" if h in ("date", "start", "end") else None)
         if fmt:
             for cell in ws[col][1:]:
@@ -448,3 +455,69 @@ def _place(ws, chart, anchor: str) -> None:
     chart.width, chart.height = 18, 7.5
     chart.x_axis.delete = chart.y_axis.delete = False  # openpyxl 3.1 verbergt ze anders
     ws.add_chart(chart, anchor)
+
+
+# ── verstoringen per software ────────────────────────────────────────────────
+
+
+def write_defects_workbook(path: Path, title: str, kpis: list[tuple[str, object]],
+                           tables: dict[str, list[dict]], months: list[dict],
+                           names: list[str], tis: list[dict],
+                           stream: tuple[list[dict], dict], limits: dict[str, tuple]) -> Path:
+    """Werkmap voor `devops-flow defects`.
+
+    Tab *Overzicht*: de kerncijfers (in Python berekend: ze hangen aan definities
+    die een formule niet kan tonen, zoals "excl. backfilled") met twee grafieken,
+    verstoringen per maand gestapeld per software en verstoringen per software.
+    Daarachter de tabellen (`tables`, in volgorde), *PerMaand*, *Waardestroom*,
+    *XmR* (doorlooptijd per opgeloste verstoring) en *TimeInStatus*.
+    """
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Overzicht"
+    ws["A1"] = title
+    ws["A1"].font = Font(bold=True, size=14)
+    for i, (label, value) in enumerate(kpis, start=3):
+        ws[f"A{i}"], ws[f"B{i}"] = label, value
+        ws[f"B{i}"].number_format = ("yyyy-mm-dd hh:mm" if isinstance(value, datetime)
+                                     else "yyyy-mm-dd" if isinstance(value, date)
+                                     else "0" if isinstance(value, int) else "0.0")
+    ws.column_dimensions["A"].width = 46
+    ws.column_dimensions["B"].width = 16
+
+    _value_stream_sheet(wb, title, *stream)
+    cols = {name: _sheet(wb, name, *as_rows(rows))[1] for name, rows in tables.items()}
+    mh, mr = as_rows(months)
+    mws, mc = _sheet(wb, "PerMaand", mh, mr)
+    if mr and names:
+        bars = BarChart()
+        bars.type, bars.grouping, bars.overlap = "col", "stacked", 100
+        bars.title, bars.y_axis.title = "Verstoringen per maand (aangemaakt)", "verstoringen"
+        for name in names:
+            bars.add_data(Reference(mws, min_col=col_idx(mc, name), min_row=1,
+                                    max_row=len(mr) + 1), titles_from_data=True)
+        bars.set_categories(Reference(mws, min_col=1, min_row=2, max_row=len(mr) + 1))
+        _place(ws, bars, "D3")
+
+    per_sw = tables.get("PerSoftware") or []
+    if per_sw:
+        sws, sc = wb["PerSoftware"], cols["PerSoftware"]
+        counts = BarChart()
+        counts.type, counts.title = "bar", "Verstoringen per software"
+        counts.add_data(Reference(sws, min_col=col_idx(sc, "defects"), min_row=1,
+                                  max_row=len(per_sw) + 1), titles_from_data=True)
+        counts.set_categories(Reference(sws, min_col=col_idx(sc, "software"), min_row=2,
+                                        max_row=len(per_sw) + 1))
+        counts.legend = None
+        _place(ws, counts, "D19")
+
+    rows = tables.get("Defects") or []
+    xws = wb.create_sheet("XmR")
+    chart = _xmr_chart(xws, 1, rows, "lead_time", limits.get("lead_time"),
+                       "Doorlooptijd per opgeloste verstoring (XmR)")
+    if chart:
+        _place(ws, chart, "D35")
+    _sheet(wb, "TimeInStatus", *as_rows(tis))
+
+    wb.save(path)
+    return path

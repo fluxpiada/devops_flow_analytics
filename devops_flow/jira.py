@@ -1,4 +1,5 @@
-"""Alles wat Jira raakt: creds, client, ophalen en de issue-cache.
+"""Alles wat Jira raakt: creds, client, velden, de CMDB (Assets/Insight), ophalen
+en de issue-cache.
 
 Jira Data Center: Bearer-PAT (geen Basic auth), self-signed certificaat, en het
 REST-pad onder `/jira` wordt automatisch gevonden.
@@ -7,7 +8,9 @@ REST-pad onder `/jira` wordt automatisch gevonden.
 from __future__ import annotations
 
 import json
+import re
 import sys
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -75,13 +78,14 @@ class JiraClient:
         r.raise_for_status()
         return r.json()
 
-    def search_all(self, jql: str, fields: str) -> list[dict]:
-        """Alle issues van een JQL mét changelog, via startAt-paginering."""
+    def search_all(self, jql: str, fields: str, expand: str = "changelog") -> list[dict]:
+        """Alle issues van een JQL (standaard mét changelog), via startAt-paginering."""
         out: list[dict] = []
         while True:
-            page = self.get("/rest/api/2/search", {
-                "jql": jql, "fields": fields, "expand": "changelog",
-                "maxResults": 100, "startAt": len(out)})
+            params = {"jql": jql, "fields": fields, "maxResults": 100, "startAt": len(out)}
+            if expand:
+                params["expand"] = expand
+            page = self.get("/rest/api/2/search", params)
             issues = page.get("issues") or []
             out.extend(issues)
             print(f"    … {len(out)}/{page.get('total', len(out))} issues", flush=True)
@@ -132,7 +136,112 @@ def story_points_field(jira: JiraClient) -> str | None:
     return None
 
 
+def field_id(fields: list[dict], name_or_id: str, required: bool = True) -> str | None:
+    """Veld-id op exacte naam (hoofdletters tellen niet), of een id dat al klopt.
+
+    Nooit een `customfield_NNNNN` hardcoden: dat verschilt per Jira-instance.
+    Dragen twee velden dezelfde naam, dan is de naam niet eenduidig en moet het
+    id worden opgegeven. `required=False`: ontbreken is geen fout (None).
+    """
+    if re.fullmatch(r"customfield_\d+", name_or_id):
+        if any(f["id"] == name_or_id for f in fields):
+            return name_or_id
+        raise SystemExit(f"Jira kent geen veld {name_or_id}.")
+    hits = [f["id"] for f in fields
+            if (f.get("name") or "").strip().lower() == name_or_id.strip().lower()]
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        raise SystemExit(f"Meerdere velden heten {name_or_id!r} ({', '.join(hits)}) — "
+                         f"geef het id op in plaats van de naam.")
+    if required:
+        raise SystemExit(f"Jira kent geen veld met de naam {name_or_id!r}.")
+    return None
+
+
+def jql_error(exc: requests.HTTPError) -> str:
+    """De foutmelding die Jira zelf bij een afgewezen JQL meestuurt."""
+    resp = exc.response
+    if resp is None:
+        return str(exc)
+    try:
+        body = resp.json()
+        msgs = body.get("errorMessages") or list((body.get("errors") or {}).values())
+    except ValueError:
+        msgs = [resp.text[:300]]
+    return f"{resp.status_code}: {'; '.join(msgs) or resp.reason}"
+
+
+def count(jira: JiraClient, jql: str) -> int:
+    return jira.get("/rest/api/2/search", {"jql": jql, "maxResults": 0}).get("total", 0)
+
+
+def where_used(jira: JiraClient, jql: str) -> tuple[int, Counter]:
+    """(totaal, {(project, issuetype): n}) over de eerste 1000 treffers van een JQL."""
+    page = jira.get("/rest/api/2/search", {"jql": jql, "fields": "project,issuetype",
+                                           "maxResults": 1000})
+    return page.get("total", 0), Counter(
+        (i["fields"]["project"]["key"], i["fields"]["issuetype"]["name"])
+        for i in page.get("issues") or [])
+
+
+# ── CMDB (Assets / Insight) ──────────────────────────────────────────────────
+
+
+def cmdb_objects(jira: JiraClient, query: str, limit: int = 50) -> list[dict]:
+    """Assets/Insight-objecten voor een IQL/AQL-query → [{label, key, type}].
+
+    Probeert het oude Insight-pad en het nieuwere Assets-pad: welke er is hangt
+    af van de versie. Zonder attributen, anders wordt het antwoord groot (en
+    bleek het dan soms ongeldige JSON).
+    """
+    for path, param in (("/rest/insight/1.0/iql/objects", "iql"),
+                        ("/rest/assets/1.0/aql/objects", "qlQuery")):
+        try:
+            r = requests.get(f"{jira.base}{path}", headers=jira.headers, verify=False,
+                             timeout=60, params={param: query, "resultPerPage": limit,
+                                                 "includeAttributes": "false"})
+        except requests.RequestException:
+            continue
+        if r.status_code == 404:
+            continue
+        if r.status_code == 400:
+            raise SystemExit(f"CMDB weigert de query {query!r}: {r.text[:200]}")
+        r.raise_for_status()
+        data = json.loads(r.text, strict=False)  # objectnamen bevatten soms tabs
+        return [{"label": o.get("label"), "key": o.get("objectKey"),
+                 "type": (o.get("objectType") or {}).get("name")}
+                for o in data.get("objectEntries") or data.get("values") or []]
+    raise SystemExit("Geen Assets/Insight-API op deze Jira — geef de software op als "
+                     "CI-sleutel (bv. CI-5103).")
+
+
 # ── issues + cache ───────────────────────────────────────────────────────────
+
+
+def _load_cache(cache: Path, fingerprint: dict, what: str = "issues") -> dict | None:
+    """De cache als die bij precies deze vraag hoort (versie, JQL, velden), anders None."""
+    if not cache.exists():
+        return None
+    try:
+        raw = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if {k: raw.get(k) for k in fingerprint} != fingerprint:
+        return None
+    age = (datetime.now() - datetime.fromisoformat(raw["generated"])).days
+    print(f"  {len(raw['issues'])} {what} uit cache ({age} dagen oud; "
+          f"--refresh voor een verse fetch)")
+    if age > 7:
+        warn(f"cache is {age} dagen oud — overweeg --refresh")
+    return raw
+
+
+def _save_cache(cache: Path, fingerprint: dict, **payload) -> None:
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({**fingerprint, "generated": datetime.now()
+                                 .isoformat(timespec="seconds"), **payload},
+                                ensure_ascii=False), encoding="utf-8")
 
 
 def fetch_issues(jira: JiraClient, project: str, since: datetime,
@@ -148,18 +257,8 @@ def fetch_issues(jira: JiraClient, project: str, since: datetime,
            f'"{since:%Y-%m-%d}" OR resolution IS EMPTY) ORDER BY key ASC')
     fingerprint = {"cache_version": CACHE_VERSION, "jql": jql}
 
-    if cache.exists() and not refresh:
-        try:
-            raw = json.loads(cache.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-        if {k: raw.get(k) for k in fingerprint} == fingerprint:
-            age = (datetime.now() - datetime.fromisoformat(raw["generated"])).days
-            print(f"  {len(raw['issues'])} issues uit cache ({age} dagen oud; "
-                  f"--refresh voor een verse fetch)")
-            if age > 7:
-                warn(f"cache is {age} dagen oud — overweeg --refresh")
-            return raw["issues"]
+    if not refresh and (raw := _load_cache(cache, fingerprint)):
+        return raw["issues"]
 
     sp = story_points_field(jira)
     fields = "summary,issuetype,status,created,resolutiondate" + (f",{sp}" if sp else "")
@@ -167,11 +266,46 @@ def fetch_issues(jira: JiraClient, project: str, since: datetime,
     issues = jira.search_all(jql, fields)
     for issue in issues:  # normaliseer het customfield naar een vaste naam
         issue["fields"]["story_points"] = issue["fields"].pop(sp, None) if sp else None
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(json.dumps({**fingerprint, "generated": datetime.now()
-                                 .isoformat(timespec="seconds"), "issues": issues},
-                                ensure_ascii=False), encoding="utf-8")
+    _save_cache(cache, fingerprint, issues=issues)
     return issues
+
+
+def linked_downtime(jira: JiraClient, downtime_field: str) -> dict[str, dict[str, float]]:
+    """{gekoppeld issue: {bron-issue: uren}} voor elk issue met een gevuld downtime-veld.
+
+    Gemeten downtime staat niet op de verstoring zelf maar op een aparte melding
+    (op ITS: de MIR-melding, "Downtime in uren"), gekoppeld aan de incidenten
+    waar die over gaat. Over de hele instance: het zijn er weinig.
+    """
+    num = downtime_field.removeprefix("customfield_")
+    sources = jira.search_all(f"cf[{num}] is not EMPTY",
+                              f"issuelinks,{downtime_field}", expand="")
+    out: dict[str, dict[str, float]] = {}
+    for src in sources:
+        hours = src["fields"].get(downtime_field)
+        for link in src["fields"].get("issuelinks") or []:
+            other = link.get("outwardIssue") or link.get("inwardIssue") or {}
+            if other.get("key"):  # twee koppelingen naar hetzelfde issue tellen één keer
+                out.setdefault(other["key"], {})[src["key"]] = hours
+    return out
+
+
+def fetch_defects(jira: JiraClient, jql: str, fields: list[str],
+                  downtime_field: str | None, cache: Path,
+                  refresh: bool) -> tuple[list[dict], dict[str, dict[str, float]]]:
+    """(verstoringen mét changelog, gekoppelde downtime), gecachet op JQL en velden."""
+    fingerprint = {"cache_version": CACHE_VERSION, "jql": jql, "fields": ",".join(fields),
+                   "downtime_field": downtime_field}
+    if not refresh and (raw := _load_cache(cache, fingerprint, "verstoringen")):
+        return raw["issues"], raw.get("linked_downtime") or {}
+    print(f"  JQL: {jql}")
+    try:
+        issues = jira.search_all(jql, ",".join(fields))
+    except requests.HTTPError as exc:
+        raise SystemExit(f"Jira weigert de JQL ({jql_error(exc)})") from exc
+    linked = linked_downtime(jira, downtime_field) if downtime_field and issues else {}
+    _save_cache(cache, fingerprint, issues=issues, linked_downtime=linked)
+    return issues, linked
 
 
 # ── sprints ──────────────────────────────────────────────────────────────────
